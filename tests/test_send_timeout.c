@@ -46,10 +46,16 @@ static void timely_send(void) {
     isotp_poll(&link);
     assert(link.send_status == ISOTP_SEND_STATUS_IDLE);
 }
-static void slow_transfer(uint32_t start) {
-    uint8_t tx[32], rx[32], payload[20] = {0};
+enum block_case { UNLIMITED, RENEW_BLOCK, EXPIRE_BLOCK };
+
+static void slow_transfer(uint32_t start, enum block_case scenario) {
+    uint8_t tx[32], rx[32], payload[27] = {0};
     uint8_t fc[] = {0x30, 0, 127};
+    uint32_t block_end;
     IsoTpLink link;
+    if (scenario != UNLIMITED) {
+        fc[1] = 2;  /* Grant two consecutive frames out of three. */
+    }
     calls = 0;
     now = start;
     isotp_init_link(&link, 0x123, tx, sizeof(tx), rx, sizeof(rx));
@@ -64,12 +70,38 @@ static void slow_transfer(uint32_t start) {
     assert(calls == 2);
     now = start + 129;
     isotp_poll(&link);
+    assert(calls == 3 && link.send_offset == 20);
+
+    /* A finite block now needs fresh permission for the final frame. */
+    block_end = now;
+    now += 50;
+    isotp_poll(&link);
+    assert(calls == 3 && link.send_status == ISOTP_SEND_STATUS_INPROGRESS);
+    if (scenario == RENEW_BLOCK) {
+        isotp_on_can_message(&link, fc, sizeof(fc));
+    }
+    now = block_end + ISO_TP_DEFAULT_RESPONSE_TIMEOUT + 1;
+    isotp_poll(&link);
     assert(calls == 3);
+    if (scenario == EXPIRE_BLOCK) {
+        assert(link.send_status == ISOTP_SEND_STATUS_ERROR);
+        assert(link.send_protocol_result == ISOTP_PROTOCOL_RESULT_TIMEOUT_BS);
+        return;
+    }
+    assert(link.send_status == ISOTP_SEND_STATUS_INPROGRESS);
+    now = block_end + fc[2] + 1;
+    isotp_poll(&link);
+    assert(calls == 4 && link.send_offset == sizeof(payload));
     assert(link.send_status == ISOTP_SEND_STATUS_IDLE);
+    assert(link.send_protocol_result == ISOTP_PROTOCOL_RESULT_OK);
 }
 int main(void) {
-    slow_transfer(0);
-    slow_transfer(UINT32_MAX - 50);
+    slow_transfer(0, UNLIMITED);
+    slow_transfer(UINT32_MAX - 50, UNLIMITED);
+    slow_transfer(0, RENEW_BLOCK);
+    slow_transfer(UINT32_MAX - 150, RENEW_BLOCK);
+    slow_transfer(0, EXPIRE_BLOCK);
+    slow_transfer(UINT32_MAX - 150, EXPIRE_BLOCK);
     timely_send();
     run_case(0);
     run_case(UINT32_MAX - 100);
